@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VidGuard — Video Editor</title>
+<meta name="description" content="Edit your own video in your browser. Preview, download and see a similarity report.">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#fafafa;color:#111}
+  main{max-width:560px;margin:0 auto;padding:28px 18px 48px}
+  h1{font-size:34px;margin:0 0 4px;letter-spacing:-.5px}
+  .sub{color:#666;margin:0 0 24px;font-size:15px}
+  .card{background:#fff;border:1px solid #e5e5e5;border-radius:16px;padding:18px;margin-bottom:16px}
+  .card h2{font-size:13px;text-transform:uppercase;letter-spacing:1.2px;color:#888;margin:0 0 12px}
+  .pick{display:block;border:2px dashed #ccc;border-radius:12px;padding:26px 16px;text-align:center;cursor:pointer;font-size:16px}
+  .pick:hover{border-color:#111}
+  .pick small{display:block;color:#888;margin-top:6px;font-size:13px}
+  input[type=file]{display:none}
+  .fname{font-size:14px;color:#333;margin-top:10px;word-break:break-all}
+  label.tick{display:flex;gap:10px;align-items:flex-start;font-size:14px;margin:16px 0;cursor:pointer}
+  label.tick input{width:20px;height:20px;margin-top:1px;flex:none}
+  button{display:block;width:100%;border:0;border-radius:12px;padding:16px;font-size:17px;font-weight:600;cursor:pointer;background:#111;color:#fff}
+  button:disabled{background:#ccc;cursor:not-allowed}
+  button.ghost{background:#fff;color:#111;border:1px solid #ddd;margin-top:10px}
+  .bar{height:14px;background:#eee;border-radius:99px;overflow:hidden;margin:10px 0 6px}
+  .bar i{display:block;height:100%;width:0;background:#111;border-radius:99px;transition:width .3s}
+  .status{font-size:14px;color:#555;min-height:20px}
+  video{width:100%;border-radius:12px;background:#000;display:block}
+  .report{font-size:15px;line-height:1.9}
+  .report b{float:right}
+  .note{font-size:13px;color:#888;line-height:1.6}
+  .hidden{display:none}
+  a.dl{display:block;text-align:center;background:#111;color:#fff;text-decoration:none;border-radius:12px;padding:16px;font-size:17px;font-weight:600;margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+  <h1>VidGuard</h1>
+  <p class="sub">Edit your own video. It stays on your phone — nothing is uploaded.</p>
+
+  <section class="card" id="step-upload">
+    <h2>1 · Uploaded</h2>
+    <label class="pick" for="file">Choose video
+      <small>MP4 / WebM / MOV · max 100 MB · max 3 minutes</small>
+    </label>
+    <input type="file" id="file" accept="video/*">
+    <div class="fname" id="fname"></div>
+    <label class="tick"><input type="checkbox" id="consent">
+      <span>This is my own video, or I have permission / a Creative Commons licence to edit it.</span>
+    </label>
+    <button id="editBtn" disabled>Edit video</button>
+  </section>
+
+  <section class="card hidden" id="step-editing">
+    <h2>2 · Editing</h2>
+    <div class="bar"><i id="barFill"></i></div>
+    <div class="status" id="status">Starting…</div>
+  </section>
+
+  <section class="card hidden" id="step-edited">
+    <h2>3 · Edited</h2>
+    <video id="preview" controls playsinline></video>
+    <a class="dl" id="download" download="vidguard-edited.mp4">Download edited video</a>
+    <div class="report" id="report" style="margin-top:16px"></div>
+    <button class="ghost" id="fpBtn">Download fingerprint JSON</button>
+    <button class="ghost" id="againBtn">Edit another video</button>
+  </section>
+
+  <p class="note">VidGuard makes a fresh edited copy of your own video: new frame, colour grade,
+  pace and sound. The similarity report compares the edited copy with your original.
+  It is not YouTube Content ID and it is not a copyright clearance or guarantee.</p>
+</main>
+
+<script type="module">
+import { FFmpeg } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js';
+import { fetchFile, toBlobURL } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js';
+
+const $ = id => document.getElementById(id);
+const fileEl=$('file'), consentEl=$('consent'), editBtn=$('editBtn');
+let file=null, editedBlob=null, report=null, fingerprint=null;
+
+function refreshBtn(){ editBtn.disabled = !(file && consentEl.checked); }
+fileEl.addEventListener('change', () => {
+  file = fileEl.files[0] || null;
+  $('fname').textContent = file ? `${file.name} · ${(file.size/1048576).toFixed(1)} MB` : '';
+  refreshBtn();
+});
+consentEl.addEventListener('change', refreshBtn);
+$('againBtn').addEventListener('click', () => location.reload());
+
+function setProgress(pct, text){
+  $('barFill').style.width = Math.max(0, Math.min(100, pct)) + '%';
+  if (text) $('status').textContent = text;
+}
+
+async function loadFFmpeg(){
+  const ffmpeg = new FFmpeg();
+  ffmpeg.on('progress', ({progress}) => {
+    if (progress > 0 && progress <= 1)
+      setProgress(15 + progress*75, `Editing… ${Math.round(progress*100)}%`);
+  });
+  const mt = typeof SharedArrayBuffer !== 'undefined';
+  const base = mt
+    ? 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm'
+    : 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm';
+  const opts = {
+    coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
+    wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
+  };
+  if (mt) opts.workerURL = await toBlobURL(`${base}/ffmpeg-core.worker.js`, 'text/javascript');
+  await ffmpeg.load(opts);
+  return ffmpeg;
+}
+
+function videoMeta(blob){
+  return new Promise((resolve, reject) => {
+    const v = document.createElement('video');
+    v.preload = 'metadata'; v.muted = true;
+    v.onloadedmetadata = () => resolve({w:v.videoWidth, h:v.videoHeight, dur:v.duration});
+    v.onerror = () => reject(new Error('Could not read this video. Try MP4.'));
+    v.src = URL.createObjectURL(blob);
+  });
+}
+
+const even = n => Math.max(2, Math.round(n/2)*2);
+
+async function editVideo(){
+  $('step-editing').classList.remove('hidden');
+  $('step-edited').classList.add('hidden');
+  editBtn.disabled = true;
+  try {
+    if (file.size > 100*1048576) throw new Error('Video is over 100 MB.');
+    const meta = await videoMeta(file);
+    if (meta.dur > 183) throw new Error('Video is over 3 minutes.');
+    setProgress(5, 'Loading editor (first time only)…');
+    const ffmpeg = await loadFFmpeg();
+    setProgress(12, 'Reading video…');
+    await ffmpeg.writeFile('in.mp4', await fetchFile(file));
+
+    // Probe for an audio track from ffmpeg's own log.
+    let log = '';
+    const onLog = ({message}) => { log += message + '\n'; };
+    ffmpeg.on('log', onLog);
+    await ffmpeg.exec(['-i','in.mp4']).catch(()=>{});
+    ffmpeg.off('log', onLog);
+    const hasAudio = /Stream.*Audio:/.test(log);
+
+    const longSide = Math.min(1280, Math.max(meta.w, meta.h));
+    const scale = longSide / Math.max(meta.w, meta.h);
+    const W = even(meta.w*scale), H = even(meta.h*scale);
+    const fgW = even(W*0.94), fgH = even(H*0.94);
+    const dur = Math.max(1, meta.dur/1.04);
+    const vFilter =
+      `[0:v]split=2[bg][fg];` +
+      `[bg]scale=${even(W/2)}:${even(H/2)}:force_original_aspect_ratio=increase,crop=${even(W/2)}:${even(H/2)},boxblur=12:2,scale=${W}:${H},eq=brightness=-0.06:saturation=0.85[bgb];` +
+      `[fg]scale=${fgW}:${fgH}:force_original_aspect_ratio=decrease,` +
+      `eq=contrast=1.08:saturation=1.18:brightness=0.02,` +
+      `colorbalance=rs=-0.06:gs=0.03:bs=0.08[fgs];` +
+      `[bgb][fgs]overlay=(W-w)/2:(H-h)/2,` +
+      `drawbox=x=14:y=14:w=iw-28:h=ih-28:color=white@0.85:t=4,setpts=PTS/1.04,fps=30[v]`;
+    const music =
+      `sine=frequency=196:duration=${dur}[m1];sine=frequency=247:duration=${dur}[m2];` +
+      `sine=frequency=294:duration=${dur}[m3];` +
+      `[m1][m2][m3]amix=inputs=3:duration=first,volume=0.05,` +
+      `afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0,dur-0.8)}:d=0.8[music]`;
+    const aFilter = hasAudio
+      ? `[0:a]atempo=1.04,equalizer=f=180:t=h:w=120:g=3,equalizer=f=6000:t=h:w=2000:g=2,acompressor,volume=1.0[voice];` +
+        music + `;[voice][music]amix=inputs=2:duration=first:dropout_transition=0[a]`
+      : music.replace('[music]','[a]');
+
+    setProgress(15, 'Editing… 0%');
+    const code = await ffmpeg.exec([
+      '-i','in.mp4','-filter_complex', vFilter + ';' + aFilter,
+      '-map','[v]','-map','[a]',
+      '-c:v','libx264','-preset','ultrafast','-crf','23','-pix_fmt','yuv420p',
+      '-c:a','aac','-b:a','128k','-movflags','+faststart','-shortest','out.mp4'
+    ]);
+    if (code !== 0) throw new Error('Editing failed. Try a smaller MP4 video.');
+    const data = await ffmpeg.readFile('out.mp4');
+    editedBlob = new Blob([data.buffer], {type:'video/mp4'});
+    await ffmpeg.terminate();
+
+    setProgress(93, 'Checking similarity…');
+    report = await similarity(file, editedBlob);
+    fingerprint = {tool:'VidGuard', created:new Date().toISOString(),
+      original:{name:file.name, bytes:file.size, width:meta.w, height:meta.h,
+        durationSeconds:+meta.dur.toFixed(2), frameHashes:report.origHashes},
+      edited:{bytes:editedBlob.size, frameHashes:report.editHashes},
+      similarity:{overallPercent:report.overall, visualPercent:report.visual,
+        audioPercent:report.audio},
+      note:'Perceptual similarity only. Not YouTube Content ID, not a copyright clearance.'};
+
+    $('preview').src = URL.createObjectURL(editedBlob);
+    $('download').href = URL.createObjectURL(editedBlob);
+    $('download').textContent =
+      `Download edited video · ${(editedBlob.size/1048576).toFixed(1)} MB`;
+    $('report').innerHTML =
+      `<div>Similarity with original <b>${report.overall}%</b></div>` +
+      `<div>Visual <b>${report.visual}%</b></div>` +
+      `<div>Audio <b>${report.audio === null ? '—' : report.audio + '%'}</b></div>`;
+    setProgress(100, 'Done.');
+    $('step-edited').classList.remove('hidden');
+    $('step-edited').scrollIntoView({behavior:'smooth'});
+  } catch (e) {
+    setProgress(0, e.message || 'Something went wrong. Please try again.');
+  } finally {
+    refreshBtn();
+  }
+}
+editBtn.addEventListener('click', editVideo);
+
+$('fpBtn').addEventListener('click', () => {
+  if (!fingerprint) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(fingerprint, null, 2)],
+    {type:'application/json'}));
+  a.download = 'vidguard-fingerprint.json';
+  a.click();
+});
+
+// --- Similarity: frame dHash + audio loudness/zero-crossing per segment ---
+async function frameHashes(blob){
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto';
+  v.src = URL.createObjectURL(blob);
+  await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = rej; });
+  const n = Math.max(4, Math.min(24, Math.floor(v.duration / 2) || 4));
+  const c = document.createElement('canvas'); c.width = 9; c.height = 8;
+  const ctx = c.getContext('2d', {willReadFrequently:true});
+  const hashes = [];
+  for (let i = 0; i < n; i++) {
+    v.currentTime = Math.min(v.duration - 0.05, (i + 0.5) * v.duration / n);
+    await new Promise(res => { v.onseeked = res; setTimeout(res, 800); });
+    ctx.drawImage(v, 0, 0, 9, 8);
+    const px = ctx.getImageData(0, 0, 9, 8).data;
+    let bits = '';
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+      const g = p => 0.299*px[p] + 0.587*px[p+1] + 0.114*px[p+2];
+      bits += g((y*9+x)*4) > g((y*9+x+1)*4) ? '1' : '0';
+    }
+    hashes.push(bits);
+  }
+  URL.revokeObjectURL(v.src);
+  return hashes;
+}
+
+async function audioProfile(blob){
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const ch = buf.getChannelData(0), sr = buf.sampleRate, seg = Math.floor(sr/4);
+    const out = [];
+    for (let s = 0; s + seg <= ch.length && out.length < 720; s += seg) {
+      let sum = 0, zc = 0;
+      for (let i = s; i < s + seg; i++) {
+        sum += ch[i]*ch[i];
+        if (i > s && (ch[i] >= 0) !== (ch[i-1] >= 0)) zc++;
+      }
+      out.push([Math.sqrt(sum/seg), zc/seg]);
+    }
+    ctx.close();
+    return out;
+  } catch { return null; }
+}
+
+async function similarity(orig, edited){
+  const [oh, eh] = [await frameHashes(orig), await frameHashes(edited)];
+  const n = Math.min(oh.length, eh.length);
+  let dist = 0;
+  for (let i = 0; i < n; i++)
+    for (let b = 0; b < 64; b++) if (oh[i][b] !== eh[i][b]) dist++;
+  const visual = +(100 * (1 - dist/(n*64))).toFixed(1);
+
+  const [oa, ea] = [await audioProfile(orig), await audioProfile(edited)];
+  let audio = null;
+  if (oa && ea && oa.length && ea.length) {
+    const m = Math.min(oa.length, ea.length);
+    let diff = 0;
+    for (let i = 0; i < m; i++) {
+      const r = Math.abs(oa[i][0]-ea[i][0]) / Math.max(oa[i][0], ea[i][0], 0.001);
+      const z = Math.abs(oa[i][1]-ea[i][1]) / Math.max(oa[i][1], ea[i][1], 0.001);
+      diff += Math.min(1, (r+z)/2);
+    }
+    audio = +(100 * (1 - diff/m)).toFixed(1);
+  }
+  const overall = audio === null ? visual : +((visual*0.6 + audio*0.4)).toFixed(1);
+  return {overall, visual, audio, origHashes:oh, editHashes:eh};
+}
+</script>
+</body>
+</html>
