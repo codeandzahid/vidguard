@@ -16,3 +16,13 @@ Browser-only video editor website. Live: https://vidguard-6ds.pages.dev/
   bypass. Similarity report is perceptual only — not Content ID, not clearance.
 
 Deploy the `site/` folder to Cloudflare Pages (project name: `vidguard`).
+
+
+## FFmpeg asset routing
+
+The Pages `_worker.js` proxies the pinned FFmpeg package assets from jsDelivr
+under this site's own origin and caches successful responses at Cloudflare's edge.
+The browser imports the FFmpeg wrapper and creates its class worker using same-origin
+URLs. Keep the wrapper/core package versions in `site/index.html` aligned when
+upgrading. Deploy the contents of `site/` to Cloudflare Pages with Workers support
+(Advanced Mode, using the included `_worker.js`).

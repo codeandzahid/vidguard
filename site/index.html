@@ -73,8 +73,10 @@
 </main>
 
 <script type="module">
-import { FFmpeg } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js';
-import { fetchFile, toBlobURL } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js';
+// All FFmpeg modules are served through this site's same-origin /ffmpeg/ proxy.
+// This prevents the browser from trying to construct a cross-origin Worker.
+import { FFmpeg } from '/ffmpeg/ffmpeg/0.12.10/dist/esm/index.js';
+import { fetchFile } from '/ffmpeg/util/0.12.1/dist/esm/index.js';
 
 const $ = id => document.getElementById(id);
 const fileEl=$('file'), consentEl=$('consent'), editBtn=$('editBtn');
@@ -95,20 +97,29 @@ function setProgress(pct, text){
 }
 
 async function loadFFmpeg(){
-  const ffmpeg = new FFmpeg();
+  // SharedArrayBuffer is usable only when Cloudflare's COOP/COEP headers
+  // successfully isolate this page. Fall back to the single-thread core otherwise.
+  const mt = window.crossOriginIsolated === true &&
+    typeof SharedArrayBuffer !== 'undefined';
+  const ffmpeg = new FFmpeg({
+    // The wrapper worker must be same-origin; do not let FFmpeg derive it from
+    // the CDN-imported module URL.
+    classWorkerURL: new URL(
+      '/ffmpeg/ffmpeg/0.12.10/dist/esm/worker.js', location.origin
+    ).href
+  });
   ffmpeg.on('progress', ({progress}) => {
     if (progress > 0 && progress <= 1)
       setProgress(15 + progress*75, `Editing… ${Math.round(progress*100)}%`);
   });
-  const mt = typeof SharedArrayBuffer !== 'undefined';
-  const base = mt
-    ? 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm'
-    : 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm';
+  const packageName = mt ? 'core-mt' : 'core';
+  const base = `/ffmpeg/${packageName}/0.12.10/dist/esm`;
   const opts = {
-    coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
-    wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
+    // Same-origin URLs: no blob conversion and no cross-origin worker access.
+    coreURL: new URL(`${base}/ffmpeg-core.js`, location.origin).href,
+    wasmURL: new URL(`${base}/ffmpeg-core.wasm`, location.origin).href,
   };
-  if (mt) opts.workerURL = await toBlobURL(`${base}/ffmpeg-core.worker.js`, 'text/javascript');
+  if (mt) opts.workerURL = new URL(`${base}/ffmpeg-core.worker.js`, location.origin).href;
   await ffmpeg.load(opts);
   return ffmpeg;
 }
