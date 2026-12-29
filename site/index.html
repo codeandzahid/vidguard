@@ -18,6 +18,13 @@
   .pick small{display:block;color:#888;margin-top:6px;font-size:13px}
   input[type=file]{display:none}
   .fname{font-size:14px;color:#333;margin-top:10px;word-break:break-all}
+  .queue-item{border:1px solid #e5e5e5;border-radius:12px;padding:12px;margin:10px 0}
+  .queue-name{font-size:14px;font-weight:650;overflow-wrap:anywhere}
+  .queue-meta{font-size:12px;color:#777;margin-top:4px}
+  .queue-actions{display:flex;gap:8px;margin-top:10px}
+  .queue-actions button{flex:1;padding:11px 10px;font-size:14px}
+  .queue-actions button.ghost{margin:0}
+  .empty-list{font-size:14px;color:#888;padding:8px 0}
   label.tick{display:flex;gap:10px;align-items:flex-start;font-size:14px;margin:16px 0;cursor:pointer}
   label.tick input{width:20px;height:20px;margin-top:1px;flex:none}
   button{display:block;width:100%;border:0;border-radius:12px;padding:16px;font-size:17px;font-weight:600;cursor:pointer;background:#111;color:#fff}
@@ -40,26 +47,30 @@
   <p class="sub">Edit your own video. It stays on your phone — nothing is uploaded.</p>
 
   <section class="card" id="step-upload">
-    <h2>1 · Uploaded</h2>
+    <h2>1 · Add videos</h2>
     <label class="pick" for="file">Choose video
       <small>MP4 / WebM / MOV · max 100 MB · max 3 minutes</small>
     </label>
-    <input type="file" id="file" accept="video/*">
-    <div class="fname" id="fname"></div>
+    <input type="file" id="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov" multiple>
+    <p class="note" id="pickStatus" aria-live="polite">Selected videos will appear in the list below. Each video can be edited separately.</p>
+  </section>
+
+  <section class="card" id="step-list">
+    <h2>2 · Uploaded video list</h2>
+    <div id="videoList" class="empty-list">No videos added yet.</div>
     <label class="tick"><input type="checkbox" id="consent">
-      <span>This is my own video, or I have permission / a Creative Commons licence to edit it.</span>
+      <span>These are my own videos, or I have permission / a Creative Commons licence to edit them.</span>
     </label>
-    <button id="editBtn" disabled>Edit video</button>
   </section>
 
   <section class="card hidden" id="step-editing">
-    <h2>2 · Editing</h2>
+    <h2>3 · Editing selected video</h2>
     <div class="bar"><i id="barFill"></i></div>
     <div class="status" id="status">Starting…</div>
   </section>
 
   <section class="card hidden" id="step-edited">
-    <h2>3 · Edited</h2>
+    <h2>4 · Edited video</h2>
     <video id="preview" controls playsinline></video>
     <a class="dl" id="download" download="vidguard-edited.mp4">Download edited video</a>
     <div class="report" id="report" style="margin-top:16px"></div>
@@ -79,17 +90,76 @@ import { FFmpeg } from '/ffmpeg/ffmpeg/0.12.10/dist/esm/index.js';
 import { fetchFile } from '/ffmpeg/util/0.12.1/dist/esm/index.js';
 
 const $ = id => document.getElementById(id);
-const fileEl=$('file'), consentEl=$('consent'), editBtn=$('editBtn');
+const fileEl=$('file'), consentEl=$('consent');
 let file=null, editedBlob=null, report=null, fingerprint=null;
+let uploadQueue = [];
+let nextQueueId = 1;
 
-function refreshBtn(){ editBtn.disabled = !(file && consentEl.checked); }
-fileEl.addEventListener('change', () => {
-  file = fileEl.files[0] || null;
-  $('fname').textContent = file ? `${file.name} · ${(file.size/1048576).toFixed(1)} MB` : '';
+function refreshBtn(){
+  document.querySelectorAll('[data-edit-id]').forEach(btn => {
+    const item = uploadQueue.find(v => v.id === Number(btn.dataset.editId));
+    btn.disabled = !item || !consentEl.checked || item.busy;
+  });
+}
+function renderQueue(){
+  const host = $('videoList');
+  if (!uploadQueue.length) {
+    host.className = 'empty-list';
+    host.textContent = 'No videos added yet.';
+    return;
+  }
+  host.className = '';
+  host.innerHTML = uploadQueue.map(item => `
+    <div class="queue-item">
+      <div class="queue-name"></div>
+      <div class="queue-meta"></div>
+      <div class="queue-actions">
+        <button data-edit-id="${item.id}" ${(!consentEl.checked || item.busy) ? 'disabled' : ''}>${item.busy ? 'Editing…' : 'Edit this video'}</button>
+        <button class="ghost" data-remove-id="${item.id}" ${item.busy ? 'disabled' : ''}>Remove</button>
+      </div>
+    </div>`).join('');
+  [...host.querySelectorAll('.queue-item')].forEach((node,index) => {
+    const item = uploadQueue[index];
+    node.querySelector('.queue-name').textContent = item.file.name;
+    node.querySelector('.queue-meta').textContent = `${(item.file.size/1048576).toFixed(1)} MB · ${item.file.type || 'Video file'}`;
+  });
   refreshBtn();
+}
+fileEl.addEventListener('change', () => {
+  const files = [...(fileEl.files || [])];
+  let added = 0;
+  for (const f of files) {
+    if (!f.type.startsWith('video/') && !/\\.(mp4|mov|webm)$/i.test(f.name)) continue;
+    uploadQueue.push({id:nextQueueId++, file:f, busy:false});
+    added++;
+  }
+  $('pickStatus').textContent = added
+    ? `${added} video${added===1?'':'s'} added to the list. Choose “Edit this video” beside the video you want to process.`
+    : 'No supported video was selected. Choose an MP4, MOV or WebM file.';
+  fileEl.value = '';
+  renderQueue();
 });
 consentEl.addEventListener('change', refreshBtn);
-$('againBtn').addEventListener('click', () => location.reload());
+$('videoList').addEventListener('click', e => {
+  const edit = e.target.closest('[data-edit-id]');
+  const remove = e.target.closest('[data-remove-id]');
+  if (edit) {
+    const item = uploadQueue.find(v => v.id === Number(edit.dataset.editId));
+    if (item && consentEl.checked && !item.busy) {
+      file = item.file;
+      editVideo(item);
+    }
+  }
+  if (remove) {
+    uploadQueue = uploadQueue.filter(v => v.id !== Number(remove.dataset.removeId));
+    renderQueue();
+  }
+});
+$('againBtn').addEventListener('click', () => {
+  $('step-editing').classList.add('hidden');
+  $('step-edited').classList.add('hidden');
+  $('step-list').scrollIntoView({behavior:'smooth'});
+});
 
 function setProgress(pct, text){
   $('barFill').style.width = Math.max(0, Math.min(100, pct)) + '%';
@@ -136,10 +206,12 @@ function videoMeta(blob){
 
 const even = n => Math.max(2, Math.round(n/2)*2);
 
-async function editVideo(){
+async function editVideo(queueItem){
+  queueItem.busy = true;
+  renderQueue();
   $('step-editing').classList.remove('hidden');
   $('step-edited').classList.add('hidden');
-  editBtn.disabled = true;
+
   try {
     if (file.size > 100*1048576) throw new Error('Video is over 100 MB.');
     const meta = await videoMeta(file);
@@ -216,10 +288,10 @@ async function editVideo(){
   } catch (e) {
     setProgress(0, e.message || 'Something went wrong. Please try again.');
   } finally {
-    refreshBtn();
+    queueItem.busy = false;
+    renderQueue();
   }
 }
-editBtn.addEventListener('click', editVideo);
 
 $('fpBtn').addEventListener('click', () => {
   if (!fingerprint) return;
